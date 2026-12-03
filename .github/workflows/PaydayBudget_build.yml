@@ -1,143 +1,145 @@
+
 name: Build Payday Budget APK
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*'
   workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
 
 permissions:
   contents: write
 
-concurrency:
-  group: payday-budget-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Compile Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
 
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
-
-      # Supports either (1) project files committed directly to the repository,
-      # or (2) a PaydayBudget ZIP archive stored in the repository root.
-      - name: Locate Android project
-        id: project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SETTINGS_FILE="$(find . -type f -name settings.gradle.kts -not -path './.git/*' -not -path './_android_project/*' -print -quit || true)"
-
-          if [ -z "$SETTINGS_FILE" ]; then
-            ZIP_FILE=""
-            for candidate in PaydayBudget_Updated.zip PaydayBudget.zip; do
-              if [ -f "$candidate" ]; then ZIP_FILE="$candidate"; break; fi
-            done
-
-            if [ -z "$ZIP_FILE" ]; then
-              ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' -print -quit || true)"
-            fi
-
-            if [ -z "$ZIP_FILE" ]; then
-              echo "ERROR: No settings.gradle.kts or Android project ZIP was found." >&2
-              exit 1
-            fi
-
-            mkdir -p _android_project
-            unzip -q -o "$ZIP_FILE" -d _android_project
-            SETTINGS_FILE="$(find _android_project -type f -name settings.gradle.kts -print -quit || true)"
-          fi
-
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: ZIP did not contain settings.gradle.kts." >&2
-            exit 1
-          fi
-
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "ERROR: Found Gradle settings, but app/build.gradle.kts is missing in $PROJECT_DIR." >&2
-            exit 1
-          fi
-
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Android project root: $PROJECT_DIR"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      # IMPORTANT: explicitly list packages. The action's implicit default
-      # can request the obsolete SDK package named "tools", which now fails
-      # with: Warning: Failed to find package 'tools'.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
-          log-accepted-android-sdk-licenses: false
 
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      # Firebase is optional in this project. If you store the complete
-      # google-services.json contents as a GitHub Actions secret, add a secret
-      # named GOOGLE_SERVICES_JSON. Otherwise the checked-in config (if any)
-      # or the app's no-Firebase configuration is used.
-      - name: Add Firebase configuration from secret (optional)
-        if: ${{ env.GOOGLE_SERVICES_JSON != '' }}
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          mkdir -p app
-          printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-
-      - name: Build debug APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: gradle --no-daemon --stacktrace clean assembleDebug
-
-      - name: Verify APK was generated
-        id: apk
-        working-directory: ${{ steps.project.outputs.dir }}
+      - name: Locate and extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -s "$APK" ]; then
-            echo "ERROR: APK was not generated or is empty: $APK" >&2
-            echo "Available APK outputs:" >&2
-            find app/build/outputs -type f -name '*.apk' -print 2>/dev/null || true
+
+          if [ -f "./gradlew" ]; then
+            echo "PROJECT_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+            echo "Project already exists in repository root."
+          else
+            ZIP_FILE=$(find . -maxdepth 3 -type f -name '*.zip' | head -n 1)
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No project ZIP or root gradlew found."
+              exit 1
+            fi
+
+            mkdir -p "$GITHUB_WORKSPACE/project_source"
+            unzip -q "$ZIP_FILE" -d "$GITHUB_WORKSPACE/project_source"
+
+            GRADLEW=$(find "$GITHUB_WORKSPACE/project_source" \
+              -type f -name gradlew | head -n 1)
+
+            if [ -z "$GRADLEW" ]; then
+              echo "ERROR: gradlew not found inside ZIP."
+              exit 1
+            fi
+
+            PROJECT_DIR=$(dirname "$GRADLEW")
+            echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          fi
+
+      - name: Apply localization and Midnight Neon patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          PATCH_LOCAL=$(find "$PROJECT_DIR" \
+            -type f -name 'PaydayBudget_localization.patch' | head -n 1)
+
+          PATCH_NEON=$(find "$PROJECT_DIR" \
+            -type f -name 'PaydayBudget_midnight_neon.patch' | head -n 1)
+
+          if [ -z "$PATCH_LOCAL" ] || [ -z "$PATCH_NEON" ]; then
+            echo "ERROR: Both patch files must be included in the project ZIP."
+            echo "Required:"
+            echo "PaydayBudget_localization.patch"
+            echo "PaydayBudget_midnight_neon.patch"
             exit 1
           fi
-          echo "path=$GITHUB_WORKSPACE/${{ steps.project.outputs.dir }}/$APK" >> "$GITHUB_OUTPUT"
-          ls -lh "$APK"
-          sha256sum "$APK"
 
-      - name: Upload APK artifact
+          apply_patch() {
+            PATCH_FILE="$1"
+
+            if git apply --check "$PATCH_FILE"; then
+              git apply "$PATCH_FILE"
+              echo "Applied: $(basename "$PATCH_FILE")"
+            elif git apply --reverse --check "$PATCH_FILE"; then
+              echo "Already applied: $(basename "$PATCH_FILE")"
+            else
+              echo "ERROR: Patch cannot be applied:"
+              echo "$PATCH_FILE"
+              exit 1
+            fi
+          }
+
+          # Apply in the required order
+          apply_patch "$PATCH_LOCAL"
+          apply_patch "$PATCH_NEON"
+
+          git diff --check
+          echo "Both patches processed successfully."
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle executable
+        run: chmod +x "$PROJECT_DIR/gradlew"
+
+      - name: Run unit tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew assembleDebug
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -type f -name '*.apk' | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+          echo "APK generated successfully: $APK"
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: PaydayBudget-debug-apk-${{ github.run_number }}
-          path: ${{ steps.apk.outputs.path }}
+          name: PaydayBudget-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
-      # A GitHub Release is created only when you push a version tag such as v1.0.0.
-      - name: Publish APK to GitHub Release
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ steps.apk.outputs.path }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+          files: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
