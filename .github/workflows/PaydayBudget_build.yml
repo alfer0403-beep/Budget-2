@@ -78,18 +78,14 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      # IMPORTANT: explicitly list packages. The action's implicit default
+      # can request the obsolete SDK package named "tools", which now fails
+      # with: Warning: Failed to find package 'tools'.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
