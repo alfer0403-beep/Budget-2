@@ -1,0 +1,186 @@
+
+name: Build Payday Budget APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Locate and extract Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ROOT="$GITHUB_WORKSPACE"
+          PROJECT_DIR=""
+
+          # First check whether the project is already extracted.
+          if [ -f "$ROOT/settings.gradle" ] || \
+             [ -f "$ROOT/settings.gradle.kts" ]; then
+            PROJECT_DIR="$ROOT"
+          else
+            # Otherwise locate and extract the project ZIP.
+            ZIP_FILE=$(find "$ROOT" -maxdepth 4 \
+              -type f -name '*.zip' | head -n 1 || true)
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No project ZIP found."
+              find "$ROOT" -maxdepth 3 -type f
+              exit 1
+            fi
+
+            mkdir -p "$ROOT/project_source"
+            unzip -oq "$ZIP_FILE" -d "$ROOT/project_source"
+
+            SETTINGS=$(find "$ROOT/project_source" \
+              -type f \( -name settings.gradle \
+              -o -name settings.gradle.kts \) \
+              | head -n 1 || true)
+
+            if [ -z "$SETTINGS" ]; then
+              echo "ERROR: Android Gradle project files not found."
+              echo "ZIP contents:"
+              find "$ROOT/project_source" -maxdepth 5 -type f | head -n 150
+              exit 1
+            fi
+
+            PROJECT_DIR=$(dirname "$SETTINGS")
+          fi
+
+          if [ ! -d "$PROJECT_DIR/app" ]; then
+            echo "ERROR: app directory not found."
+            echo "Detected project: $PROJECT_DIR"
+            find "$PROJECT_DIR" -maxdepth 3 -type f | head -n 100
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Android project found: $PROJECT_DIR"
+
+      - name: Create Gradle wrapper if missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          if [ ! -f gradlew ]; then
+            echo "Gradle wrapper missing. Generating Gradle 8.9 wrapper."
+            gradle wrapper --gradle-version 8.9
+          fi
+
+          chmod +x gradlew
+
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ] || \
+             [ ! -f gradle/wrapper/gradle-wrapper.properties ]; then
+            echo "ERROR: Gradle wrapper files could not be generated."
+            exit 1
+          fi
+
+          ./gradlew --version
+
+      - name: Apply localization and Midnight Neon patches
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PATCH_LOCAL=$(find "$GITHUB_WORKSPACE" \
+            -type f -name 'PaydayBudget_localization.patch' \
+            ! -path '*/.git/*' | head -n 1 || true)
+
+          PATCH_NEON=$(find "$GITHUB_WORKSPACE" \
+            -type f -name 'PaydayBudget_midnight_neon.patch' \
+            ! -path '*/.git/*' | head -n 1 || true)
+
+          if [ -z "$PATCH_LOCAL" ] || [ -z "$PATCH_NEON" ]; then
+            echo "ERROR: Both patch files are required."
+            find "$GITHUB_WORKSPACE" -type f -name '*.patch'
+            exit 1
+          fi
+
+          cd "$PROJECT_DIR"
+
+          apply_patch() {
+            PATCH="$1"
+            NAME=$(basename "$PATCH")
+
+            if git apply --check "$PATCH"; then
+              git apply "$PATCH"
+              echo "Applied: $NAME"
+            elif git apply --reverse --check "$PATCH"; then
+              echo "Already applied: $NAME"
+            else
+              echo "ERROR: Patch does not match the project: $NAME"
+              exit 1
+            fi
+          }
+
+          apply_patch "$PATCH_LOCAL"
+          apply_patch "$PATCH_NEON"
+
+          echo "Both patches processed successfully."
+
+      - name: Run unit tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew assembleDebug
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -type f -name '*.apk' | head -n 1 || true)
+
+          if [ -z "$APK" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+          echo "APK successfully generated: $APK"
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaydayBudget-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
