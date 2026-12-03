@@ -21,6 +21,28 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Locate Android project (unzip it first if it was committed as a zip)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE"
+          if [ -f "$ROOT/settings.gradle" ] || [ -f "$ROOT/settings.gradle.kts" ]; then
+            echo "PROJECT=." >> "$GITHUB_ENV"
+          else
+            ZIP_FILE=$(find "$ROOT" -maxdepth 2 -type f -name '*.zip' | head -n 1 || true)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: no settings.gradle(.kts) and no project zip found at repo root."
+              exit 1
+            fi
+            unzip -q -o "$ZIP_FILE" -d "$ROOT"
+            SETTINGS=$(find "$ROOT" -maxdepth 3 -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1 || true)
+            if [ -z "$SETTINGS" ]; then
+              echo "ERROR: unzipped $ZIP_FILE but found no settings.gradle(.kts)."
+              exit 1
+            fi
+            echo "PROJECT=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+          fi
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -42,6 +64,7 @@ jobs:
           gradle-version: '8.9'
 
       - name: Configure optional Firebase project
+        working-directory: ${{ env.PROJECT }}
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
@@ -50,12 +73,15 @@ jobs:
           fi
 
       - name: Run unit tests
+        working-directory: ${{ env.PROJECT }}
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build debug APK
+        working-directory: ${{ env.PROJECT }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Verify APK was created
+        working-directory: ${{ env.PROJECT }}
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
@@ -65,7 +91,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PaydayBudget-debug-${{ github.run_number }}
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -79,7 +105,7 @@ jobs:
             Automatically compiled Payday Budget Android APK.
 
             Install the attached APK on your Android phone. Keep the same app signing key for future updates.
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: ${{ env.PROJECT }}/app/build/outputs/apk/debug/app-debug.apk
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
